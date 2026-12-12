@@ -260,28 +260,28 @@ def listar_doadores():
 
 @app.get("/doadores/<tiposangue>")
 def buscar_doador_tiposangue(tiposangue):
-    tiposangue = tiposangue.replace(' ', '+')
-    with open("doadores.json", "r") as f:
-        dados=json.load(f)
+    tipo = tiposangue.replace(' ', '+').upper()
 
-    doadores =[d for d in dados["doadores"] if d["tipo_sanguineo"]==tiposangue]
-    
-    if not doadores:
-        return jsonify({"mensagem": "Esse tipo sanguineo nao existe, ou não há doadores desse tipo"}), 404
-    
-    resposta = []
-    for doador in doadores:
-        resposta.append({
-            "Nome": doador["nome"],
-            "Tipo Sanguineo": doador["tipo_sanguineo"],
-            "Idade": doador["idade"],
-            "Peso": f'{doador["peso"]}kg',
-            "Altura": f'{doador["altura"]}m',
-            "Genero": doador["genero"],
-            "Cidade": doador["cidade"],
-            "Contato": doador["telefone"]
-        })
-    return jsonify(resposta), 200
+    if tipo not in TIPOS_SANGUINEOS:
+        return jsonify({"mensagem": "tipo sanguíneo inválido (use A+, A-, B+, B-, AB+, AB-, O+ ou O-)"}), 400
+
+    with get_conn() as conn:
+        doadores = conn.execute("""
+            SELECT id,
+                   nome,
+                   tipo_sanguineo,
+                   date_part('year', age(data_nascimento))::int AS idade,
+                   peso_kg::float  AS peso,
+                   altura_m::float AS altura,
+                   genero,
+                   cidade,
+                   telefone
+            FROM doador
+            WHERE tipo_sanguineo = %s::tipo_sangue
+            ORDER BY nome
+        """, (tipo,)).fetchall()
+
+    return jsonify(doadores), 200
 
 @app.delete('/doadores/id/<int:id>')
 def deletar_doador(id):
