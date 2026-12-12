@@ -285,13 +285,15 @@ def buscar_doador_tiposangue(tiposangue):
 
 @app.delete('/doadores/id/<int:id>')
 def deletar_doador(id):
-    doadores = carregar('doadores.json')
-    
-    for doador in doadores["doadores"]:
-        if doador.get('id') == id:
-            doadores["doadores"].remove(doador)
-            salvar('doadores.json', doadores)
-            return jsonify({"mensagem": "Doador deletado com sucesso!"}), 200
-    return jsonify({"mensagem": "Doador não encontrado"}), 404  
+    try:
+        with get_conn() as conn:
+            apagado = conn.execute(
+                "DELETE FROM doador WHERE id = %s RETURNING id", (id,)
+            ).fetchone()
+    except (psycopg.errors.ForeignKeyViolation, psycopg.errors.RestrictViolation):
+        return jsonify({"mensagem": "não é possível excluir: o doador possui doações registradas"}), 409
+    if apagado is None:
+        return jsonify({"mensagem": "doador não encontrado"}), 404
+    return jsonify({"mensagem": "doador deletado com sucesso!"}), 200
 
 app.run(debug=True)
