@@ -1,6 +1,7 @@
 from flask import Flask, request, jsonify
 import json
 from flask_cors import CORS
+from db import get_conn
 
 app = Flask(__name__)
 CORS(app)
@@ -13,23 +14,36 @@ def salvar(arq, dados):
     with open(arq, 'w') as f:
         json.dump(dados, f, indent=4)
 
+SELECT_DOADOR = """
+    SELECT id,
+           nome,
+           cpf,
+           data_nascimento::text AS data_nascimento,
+           date_part('year', age(data_nascimento))::int AS idade,
+           peso_kg::float  AS peso,
+           altura_m::float AS altura,
+           genero,
+           tipo_sanguineo,
+           cidade,
+           telefone
+    FROM doador
+"""
+
 @app.get('/doadores/cpf/<cpf>') 
 def get_doadores_por_cpf(cpf):
-    doadores =carregar('doadores.json')
-
-    for doador in doadores["doadores"]:
-        if doador.get('cpf') == cpf:
-            return jsonify(doador), 200
-    return jsonify({"mensagem": "doador não encontrado"}), 404
+    with get_conn() as conn:
+        doador = conn.execute(SELECT_DOADOR + " WHERE cpf = %s", (cpf,)).fetchone()
+    if doador is None:
+        return jsonify({"mensagem": "doador não encontrado"}), 404
+    return jsonify(doador), 200
 
 @app.get('/doadores/id/<int:id>') 
 def get_doadores_por_id(id):
-    doadores =carregar('doadores.json')
-    id=int(id)
-    for doador in doadores["doadores"]:
-        if doador.get('id') == id:
-            return jsonify(doador), 200
-    return jsonify({"mensagem": "doador não encontrado"}), 404
+    with get_conn() as conn:
+        doador = conn.execute(SELECT_DOADOR + " WHERE id = %s", (id,)).fetchone()
+    if doador is None:
+        return jsonify({"mensagem": "doador não encontrado"}), 404
+    return jsonify(doador), 200
 
 @app.get('/bolsas/id/<int:id>')
 def get_bolsas_por_id(id):
@@ -190,22 +204,21 @@ def criar_doador():
 
 @app.get("/doadores")
 def listar_doadores():
-    with open("doadores.json", "r") as f:
-        dados=json.load(f)
-    doadores=dados["doadores"]
-    resposta=[]
-    for doador in doadores:
-        resposta.append({
-            "Nome": doador["nome"],
-            "Tipo Sanguineo": doador["tipo_sanguineo"],
-            "Idade ": doador["idade"],
-            "Peso": f'{doador["peso"]}kg',
-            "Altura": f'{doador["altura"]}m',
-            "Genero": doador["genero"],
-            "Cidade": doador["cidade"],
-            "Contato": doador["telefone"]
-        })
-    return jsonify(resposta)
+    with get_conn() as conn:
+        doadores = conn.execute("""
+            SELECT id,
+                   nome,
+                   tipo_sanguineo,
+                   date_part('year', age(data_nascimento))::int AS idade,
+                   peso_kg::float  AS peso,
+                   altura_m::float AS altura,
+                   genero,
+                   cidade,
+                   telefone
+            FROM doador
+            ORDER BY nome
+        """).fetchall()
+    return jsonify(doadores), 200
 
 @app.get("/doadores/<tiposangue>")
 def buscar_doador_tiposangue(tiposangue):
