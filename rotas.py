@@ -2,7 +2,7 @@ from flask import Flask, request, jsonify
 import json, psycopg
 from flask_cors import CORS
 from db import get_conn
-from datetime import date
+from datetime import date, timedelta
 
 app = Flask(__name__)
 CORS(app)
@@ -44,6 +44,46 @@ SELECT_BOLSA = """
     JOIN local_armazenamento l ON l.id = b.local_id
 """
 
+STATUS_BOLSA = {'disponivel', 'reservada', 'utilizada', 'descartada'}
+CAMPOS_CRIAR_BOLSA = {'tipo_sanguineo', 'volume_ml', 'local_armazenamento', 'data_coleta', 'data_validade', 'status'}
+CAMPOS_EDITAVEIS_BOLSA = {'volume_ml', 'local_armazenamento', 'data_coleta', 'data_validade', 'status'}
+TIPOS_SANGUINEOS = {'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'}
+GENEROS = {'Masculino', 'Feminino', 'Outro'}
+
+def validar_bolsa(dados, parcial=False):
+    if not parcial:
+        for campo in ['tipo_sanguineo', 'volume_ml', 'local_armazenamento']:
+            if dados.get(campo) is None:
+                return f"o campo '{campo}' é obrigatório"
+            
+    if 'tipo_sanguineo' in dados:
+        tipo = dados['tipo_sanguineo']
+        if not isinstance(tipo, str) or tipo not in TIPOS_SANGUINEOS:
+            return "o campo 'tipo_sanguineo' é inválido (use A+, A-, B+, B-, AB+, AB-, O+ ou O-)"
+        
+    if 'volume_ml' in dados:
+        vol = dados['volume_ml']
+        if isinstance(vol, bool) or not isinstance(vol, int) or not 1 <= vol <= 1000:
+            return "o campo 'volume_ml' deve ser um número inteiro entre 1 e 1000"
+        
+    if 'local_armazenamento' in dados:
+        local = dados['local_armazenamento']
+        if not isinstance(local, str) or not local.strip():
+            return "o campo 'local_armazenamento' deve ser o nome do local"
+        
+    if 'status' in dados:
+        if not isinstance(dados['status'], str) or dados['status'] not in STATUS_BOLSA:
+            return "o campo 'status' deve ser disponivel, reservada, utilizada ou descartada"
+        
+    for campo in ('data_coleta', 'data_validade'):
+        if campo in dados:
+            try:
+                date.fromisoformat(dados[campo])
+            except (TypeError, ValueError):
+                return f"o campo '{campo}' deve estar no formato AAAA-MM-DD"
+            
+    return None
+
 @app.get('/doadores/cpf/<cpf>') 
 def get_doadores_por_cpf(cpf):
     with get_conn() as conn:
@@ -69,15 +109,58 @@ def get_bolsas_por_id(id):
     return jsonify(bolsa), 200
 
 @app.put('/bolsas/<int:id>')
-def atualizar(id):
-    bolsas = carregar('bolsas_sangues.json')
-    dados = request.json
-    for bolsa in bolsas["bolsas_sangues"]:
-        if bolsa.get('id') == id:
-            bolsa.update(dados)
-            salvar('bolsas_sangues.json', bolsas)
-            return jsonify({"mensagem": "ok"}), 200
-    return jsonify({"mensagem": "não encontrado"}), 404
+def atualizar_bolsa(id):
+    dados = request.get_json(silent=True)
+    if not isinstance(dados, dict) or not dados:
+        return jsonify({"mensagem": "envie um JSON com ao menos um campo para atualizar"}), 400
+    
+    nao_editaveis = set(dados) - CAMPOS_EDITAVEIS_BOLSA
+    if nao_editaveis:
+        return jsonify({"mensagem": f"campos que não podem ser alterados: {', '.join(sorted(nao_editaveis))}"}), 400
+    
+    erro = validar_bolsa(dados, parcial=True)
+    if erro:
+        return jsonify({"mensagem": erro}), 400
+    
+    nova_coleta = date.fromisoformat(dados['data_coleta']) if 'data_coleta' in dados else None
+    nova_validade = date.fromisoformat(dados['data_validade']) if 'data_validade' in dados else None
+
+    with get_conn() as conn:
+        atual = conn.execute(
+            "SELECT data_coleta, data_validade FROM bolsa WHERE id = %s", (id,)
+        ).fetchone()
+        if atual is None:
+            return jsonify({"mensagem": "bolsa não encontrada"}), 404
+        
+        novo_local_id = None
+        if 'local_armazenamento' in dados:
+            local = conn.execute(
+                "SELECT id FROM local_armazenamento WHERE nome = %s",
+                (dados['local_armazenamento'].strip(),)
+            ).fetchone()
+            if local is None:
+                return jsonify({"mensagem": "local de armazenamento não encontrado"}), 400
+            novo_local_id = local['id']
+
+        coleta = nova_coleta or atual['data_coleta']
+        validade = nova_validade or atual['data_validade']
+        if validade <= coleta:
+            return jsonify({"mensagem": "'data_validade' deve ser depois de 'data_coleta'"}), 400
+        
+        conn.execute("""
+            UPDATE bolsa SET
+                volume_ml     = COALESCE(%s, volume_ml),
+                data_coleta   = COALESCE(%s, data_coleta),
+                data_validade = COALESCE(%s, data_validade),
+                status        = COALESCE(%s, status),
+                local_id      = COALESCE(%s, local_id)
+            WHERE id = %s
+        """, (dados.get('volume_ml'), nova_coleta, nova_validade,
+              dados.get('status'), novo_local_id, id))
+        
+        bolsa = conn.execute(SELECT_BOLSA + " WHERE b.id = %s", (id,)).fetchone()
+
+    return jsonify(bolsa), 200
 
 @app.post('/login')
 def login():
@@ -112,41 +195,41 @@ def login():
 
 @app.post('/bolsas')
 def criar_bolsa():
-    dados=request.json
-
-    campos_obrigatorios = ['id', 'tipo_sanguineo', 'quantidade', 'volume_ml', 'volume_total_ml', 'local_armazenamento', 'status', 'temperatura']
-    for campo in campos_obrigatorios:
-        if dados.get(campo) is None:
-            return jsonify({"mensagem": f"o campo '{campo}' é obrigatorio"}), 400
+    dados = request.get_json(silent=True)
+    if not isinstance(dados, dict):
+        return jsonify({"mensagem": "envie um JSON válido no corpo da requisição"}), 400
+    
+    desconhecidos = set(dados) - CAMPOS_CRIAR_BOLSA
+    if desconhecidos:
+        return jsonify({"mensagem": f"campos não reconhecidos: {', '.join(sorted(desconhecidos))}"}), 400
+    
+    erro = validar_bolsa(dados)
+    if erro:
+        return jsonify({"mensagem": erro}), 400
+    
+    coleta = date.fromisoformat(dados['data_coleta']) if 'data_coleta' in dados else date.today()
+    validade = date.fromisoformat(dados['data_validade']) if 'data_validade' in dados else coleta + timedelta(days=35)
+    if validade <= coleta:
+        return jsonify({"mensagem": "'data_validade' deve ser depois de 'data_coleta'"}), 400
+    
+    with get_conn() as conn:
+        local = conn.execute(
+            "SELECT id FROM local_armazenamento WHERE nome = %s",
+            (dados['local_armazenamento'].strip(),)
+        ).fetchone()
+        if local is None:
+            return jsonify({"mensagem": "local de armazenamento não encontrado"}), 400
         
-    campos_string = ['tipo_sanguineo', 'local_armazenamento', 'status']
-    for campo in campos_string:
-        verificar=dados.get(campo)
-        if not isinstance(verificar, str):
-            return jsonify({"mensagem": f"o campo '{campo}' é do tipo string"}), 400
+        nova = conn.execute("""
+            INSERT INTO bolsa (local_id, tipo_sanguineo, volume_ml, data_coleta, data_validade, status)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING id
+        """, (local['id'], dados['tipo_sanguineo'], dados['volume_ml'],
+              coleta, validade, dados.get('status', 'disponivel'))).fetchone()
         
-    campos_inteiro = ['id', 'quantidade', 'volume_ml', 'volume_total_ml']
-    for campo in campos_inteiro:
-        verificar=dados.get(campo)
-        if not isinstance(verificar, int):
-            return jsonify({"mensagem": f"o campo '{campo}' é do tipo inteiro"}), 400
+        bolsa = conn.execute(SELECT_BOLSA + " WHERE b.id = %s", (nova['id'],)).fetchone()
 
-    if not dados.get('tipo_sanguineo'):
-        return jsonify({"mensagem": "Campo tipo obrigatorio"}), 400
-
-    with open('bolsas_sangues.json', 'r') as f:
-        bolsas = json.load(f)
-
-    bolsas["bolsas_sangues"].append(dados)
-
-    with open('bolsas_sangues.json', 'w') as f:
-        json.dump(bolsas, f, indent=4)
-
-    resposta = {
-        "mensagem": "Bolsa cadastrada com sucesso!"
-    }
-
-    return jsonify(resposta), 201
+    return jsonify(bolsa), 201
 
 @app.get("/bolsas")
 def buscar_bolsas():
@@ -170,9 +253,6 @@ def bolsas_por_tipo(tipo):
             (tipo,)
         ).fetchall()
     return jsonify(bolsas), 200
-
-TIPOS_SANGUINEOS = {'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'}
-GENEROS = {'Masculino', 'Feminino', 'Outro'}
 
 def validar_doador(dados):
     if not isinstance(dados, dict):
@@ -220,7 +300,6 @@ def validar_doador(dados):
         return "o campo 'data_nascimento' não pode ser no futuro"
 
     return None
-
 
 @app.post('/doadores')
 def criar_doador():
