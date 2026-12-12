@@ -1,7 +1,8 @@
 from flask import Flask, request, jsonify
-import json
+import json, psycopg
 from flask_cors import CORS
 from db import get_conn
+from datetime import date
 
 app = Flask(__name__)
 CORS(app)
@@ -161,46 +162,83 @@ def BolsasPorTipo(tipo):
             return jsonify(bolsa), 200
     return jsonify({"erro": "tipo sanguíneo não encontrado"}), 404
 
+TIPOS_SANGUINEOS = {'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'}
+GENEROS = {'Masculino', 'Feminino', 'Outro'}
+
+def validar_doador(dados):
+    if not isinstance(dados, dict):
+        return "envie um JSON válido no corpo da requisição"
+
+    campos_texto = ['nome', 'cpf', 'data_nascimento', 'genero', 'tipo_sanguineo', 'cidade', 'telefone']
+    campos_numero = ['peso', 'altura']
+
+    for campo in campos_texto + campos_numero:
+        valor = dados.get(campo)
+        if valor is None or (isinstance(valor, str) and not valor.strip()):
+            return f"o campo '{campo}' é obrigatório"
+
+    for campo in campos_texto:
+        if not isinstance(dados[campo], str):
+            return f"o campo '{campo}' deve ser texto"
+
+    for campo in campos_numero:
+        valor = dados[campo]
+        if isinstance(valor, bool) or not isinstance(valor, (int, float)):
+            return f"o campo '{campo}' deve ser um número"
+
+    if not 20 <= dados['peso'] <= 300:
+        return "o campo 'peso' deve estar entre 20 e 300 kg"
+    if not 0.5 <= dados['altura'] <= 2.5:
+        return "o campo 'altura' deve estar entre 0.5 e 2.5 m"
+
+    if not (len(dados['cpf']) == 11 and dados['cpf'].isdigit()):
+        return "o campo 'cpf' deve ter 11 dígitos, só números"
+
+    if not (10 <= len(dados['telefone']) <= 11 and dados['telefone'].isdigit()):
+        return "o campo 'telefone' deve ter 10 ou 11 dígitos, só números"
+
+    if dados['genero'] not in GENEROS:
+        return "o campo 'genero' deve ser Masculino, Feminino ou Outro"
+
+    if dados['tipo_sanguineo'] not in TIPOS_SANGUINEOS:
+        return "o campo 'tipo_sanguineo' é inválido (use A+, A-, B+, B-, AB+, AB-, O+ ou O-)"
+
+    try:
+        nascimento = date.fromisoformat(dados['data_nascimento'])
+    except ValueError:
+        return "o campo 'data_nascimento' deve estar no formato AAAA-MM-DD"
+    if nascimento > date.today():
+        return "o campo 'data_nascimento' não pode ser no futuro"
+
+    return None
+
+
 @app.post('/doadores')
 def criar_doador():
-    dados = request.json
+    dados = request.get_json(silent=True)
 
-    campos_obrigatorios = ['id', 'nome', 'cpf', 'idade', 'peso', 'altura', 'genero', 'tipo_sanguineo', 'cidade', 'telefone']
-    for campo in campos_obrigatorios:
-        if not dados.get(campo):
-            return jsonify({"mensagem": f"o campo '{campo}' é obrigatorio"}), 400
-    
-    campos_string = ['nome', 'cpf', 'genero', 'tipo_sanguineo', 'cidade', 'telefone']
-    for campo in campos_string:
-        verificar=dados.get(campo)
-        if not isinstance(verificar, str):
-            return jsonify({"mensagem": f"o campo '{campo}' é do tipo string"}), 400
+    erro = validar_doador(dados)
+    if erro:
+        return jsonify({"mensagem": erro}), 400
 
-    campos_inteiros = ['id', 'idade']
-    for campo in campos_inteiros:
-        verificar=dados.get(campo)
-        if not isinstance(verificar, int):
-            return jsonify({"mensagem": f"o campo '{campo}' é do tipo inteiro"}), 400
+    try:
+        with get_conn() as conn:
+            novo = conn.execute("""
+                INSERT INTO doador
+                    (nome, cpf, data_nascimento, peso_kg, altura_m,
+                     genero, tipo_sanguineo, cidade, telefone)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+            """, (dados['nome'].strip(), dados['cpf'], dados['data_nascimento'],
+                  dados['peso'], dados['altura'], dados['genero'],
+                  dados['tipo_sanguineo'], dados['cidade'].strip(), dados['telefone'])
+            ).fetchone()
 
-    campos_float = ['peso', 'altura']
-    for campo in campos_float:
-        verificar=dados.get(campo)
-        if isinstance(verificar, bool) or not isinstance(verificar, (int, float)):
-            return jsonify({"mensagem": f"o campo '{campo}' deve ser um número"}), 400
+            doador = conn.execute(SELECT_DOADOR + " WHERE id = %s", (novo['id'],)).fetchone()
+    except psycopg.errors.UniqueViolation:
+        return jsonify({"mensagem": "já existe um doador cadastrado com esse CPF"}), 409
 
-    with open('doadores.json', 'r') as f:
-        doadores = json.load(f)
-    
-    doadores["doadores"].append(dados)
-
-    with open('doadores.json', 'w') as f:
-        json.dump(doadores, f, indent=4)
-
-    resposta = {
-        "mensagem": "doador cadastrado com sucesso!"
-    }
-
-    return jsonify(resposta), 201
+    return jsonify(doador), 201
 
 @app.get("/doadores")
 def listar_doadores():
