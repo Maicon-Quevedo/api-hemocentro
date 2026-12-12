@@ -30,6 +30,20 @@ SELECT_DOADOR = """
     FROM doador
 """
 
+SELECT_BOLSA = """
+    SELECT b.id,
+           b.tipo_sanguineo,
+           b.volume_ml,
+           b.data_coleta::text    AS data_coleta,
+           b.data_validade::text  AS data_validade,
+           b.status,
+           l.nome                 AS local_armazenamento,
+           l.temperatura_c::float AS temperatura,
+           b.doacao_id
+    FROM bolsa b
+    JOIN local_armazenamento l ON l.id = b.local_id
+"""
+
 @app.get('/doadores/cpf/<cpf>') 
 def get_doadores_por_cpf(cpf):
     with get_conn() as conn:
@@ -46,14 +60,13 @@ def get_doadores_por_id(id):
         return jsonify({"mensagem": "doador não encontrado"}), 404
     return jsonify(doador), 200
 
-@app.get('/bolsas/id/<int:id>')
+@app.get("/bolsas/id/<int:id>")
 def get_bolsas_por_id(id):
-    bolsas =carregar('bolsas_sangues.json')
-    id=int(id)
-    for bolsa in bolsas["bolsas_sangues"]:
-        if bolsa.get('id') == id:
-            return jsonify(bolsa), 200
-    return jsonify({"mensagem": "bolsa não encontrado"}), 404
+    with get_conn() as conn:
+        bolsa = conn.execute(SELECT_BOLSA + " WHERE b.id = %s", (id,)).fetchone()
+    if bolsa is None:
+        return jsonify({"mensagem": "bolsa não encontrada"}), 404
+    return jsonify(bolsa), 200
 
 @app.put('/bolsas/<int:id>')
 def atualizar(id):
@@ -137,30 +150,26 @@ def criar_bolsa():
 
 @app.get("/bolsas")
 def buscar_bolsas():
-    with open("bolsas_sangues.json", "r") as f:
-        dados=json.load(f)
-    bolsas=dados["bolsas_sangues"]
-    resposta=[]
-    for bolsa in bolsas:
-        resposta.append({
-            "Tipo Sanguineo": bolsa["tipo_sanguineo"],
-            "Quantidade ": bolsa["quantidade"],
-            "Volume Total": f'{bolsa["volume_total_ml"]}ml',
-            "Local armazenado": bolsa["local_armazenamento"],
-            "Temperatura de Armazenamento": f'{bolsa["temperatura"]}ºC',
-            "Status": bolsa["status"]
-        })
-    return jsonify(resposta)
+    with get_conn() as conn:
+        estoque = conn.execute("""
+            SELECT tipo_sanguineo, quantidade, volume_total_ml
+            FROM estoque_por_tipo
+            ORDER BY tipo_sanguineo
+        """).fetchall()
+    return jsonify(estoque), 200
 
 @app.get("/bolsas/<tipo>")
-def BolsasPorTipo(tipo):
-    with open("bolsas_sangues.json", "r") as f:
-        dados = json.load(f)
-    bolsas = dados["bolsas_sangues"]
-    for bolsa in bolsas:
-        if bolsa["tipo_sanguineo"]==tipo:
-            return jsonify(bolsa), 200
-    return jsonify({"erro": "tipo sanguíneo não encontrado"}), 404
+def bolsas_por_tipo(tipo):
+    tipo = tipo.replace(' ', '+').upper()
+    if tipo not in TIPOS_SANGUINEOS:
+        return jsonify({"mensagem": "tipo sanguíneo inválido (use A+, A-, B+, B-, AB+, AB-, O+ ou O-)"}), 400
+
+    with get_conn() as conn:
+        bolsas = conn.execute(
+            SELECT_BOLSA + " WHERE b.tipo_sanguineo = %s::tipo_sangue ORDER BY b.data_validade, b.id",
+            (tipo,)
+        ).fetchall()
+    return jsonify(bolsas), 200
 
 TIPOS_SANGUINEOS = {'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'}
 GENEROS = {'Masculino', 'Feminino', 'Outro'}
