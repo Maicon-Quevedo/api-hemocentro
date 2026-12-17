@@ -1,5 +1,5 @@
 from flask import Flask, request, jsonify
-import json, psycopg
+import json, psycopg, bcrypt
 from flask_cors import CORS
 from db import get_conn
 from datetime import date, timedelta
@@ -164,33 +164,44 @@ def atualizar_bolsa(id):
 
 @app.post('/login')
 def login():
-    dados=request.json
-    email=dados.get('email')
-    senha=dados.get('senha')
+    dados = request.get_json(silent=True)
+    if not isinstance(dados, dict):
+        return jsonify({"mensagem": "envie um JSON válido no corpo da requisição"}), 400
 
-    campos_obrigatorios = ['email', 'senha']
-    for campo in campos_obrigatorios: 
-        if not dados.get(campo): 
-            return jsonify({"mensagem": f"o campo '{campo}' é obrigatorio"}), 400
-        
-    campos_string = ['email', 'senha']
-    for campo in campos_string:
-        verificar=dados.get(campo)
-        if not isinstance(verificar, str):
-            return jsonify({"mensagem": f"o campo '{campo}' é do tipo string"}), 400
+    for campo in ('email', 'senha'):
+        valor = dados.get(campo)
+        if not isinstance(valor, str) or not valor.strip():
+            return jsonify({"mensagem": f"o campo '{campo}' é obrigatório e deve ser texto"}), 400
 
-    with open('usuarios.json', 'r') as f:
-        usuarios = json.load(f)
+    with get_conn() as conn:
+        usuario = conn.execute("""
+            SELECT u.id,
+                   u.nome,
+                   u.email,
+                   u.perfil,
+                   u.senha_hash,
+                   d.tipo_sanguineo
+            FROM usuario u
+            LEFT JOIN doador d ON d.usuario_id = u.id
+            WHERE lower(u.email) = lower(%s)
+        """, (dados['email'].strip(),)).fetchone()
 
-    usuario=next((u for u in usuarios["usuarios"] if u["email"]==email and u["senha"]==senha), None)
+    senha_ok = False
+    if usuario is not None:
+        try:
+            senha_ok = bcrypt.checkpw(dados['senha'].encode(), usuario['senha_hash'].encode())
+        except ValueError:
+            senha_ok = False
 
-    if not usuario:
+    if not senha_ok:
         return jsonify({"mensagem": "email ou senha incorretos"}), 401
 
     return jsonify({
         "mensagem": "login realizado com sucesso!",
-        "nome": usuario["nome"],
-        "tipo_sanguineo": usuario["tipo_sanguineo"]
+        "id": usuario['id'],
+        "nome": usuario['nome'],
+        "perfil": usuario['perfil'],
+        "tipo_sanguineo": usuario['tipo_sanguineo']
     }), 200
 
 @app.post('/bolsas')
