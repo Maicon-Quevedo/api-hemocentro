@@ -1,19 +1,11 @@
 from flask import Flask, request, jsonify
-import json, psycopg, bcrypt
+import psycopg, bcrypt
 from flask_cors import CORS
 from db import get_conn
 from datetime import date, timedelta
 
 app = Flask(__name__)
 CORS(app)
-
-def carregar(arq):
-    with open(arq , 'r') as f:
-        return json.load(f)
-    
-def salvar(arq, dados):
-    with open(arq, 'w') as f:
-        json.dump(dados, f, indent=4)
 
 SELECT_DOADOR = """
     SELECT id,
@@ -395,4 +387,5 @@ def deletar_doador(id):
         return jsonify({"mensagem": "doador não encontrado"}), 404
     return jsonify({"mensagem": "doador deletado com sucesso!"}), 200
 
-app.run(debug=True)
+if __name__ == "__main__":
+    app.run(debug=True)
